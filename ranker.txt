@@ -1,0 +1,18 @@
+----Install the reranker package----
+Open your environment (activate .venv) and run:
+
+python -m pip install --upgrade pip
+python -m pip install sentence-transformers
+pip install langchain-community sentence-transformers chromadb faiss-cpu  # faiss-cpu optional/conda recommended
+
+If you have a GPU and want the reranker to run on GPU, ensure torch with CUDA is installed that matches your GPU drivers:
+
+Example (CUDA 11.8):
+python -m pip install torch --index-url https://download.pytorch.org/whl/cu118
+
+If CPU-only, the above sentence-transformers will work (it installs CPU torch by default or uses your existing torch).
+
+set RERANK_MODEL=cross-encoder/ms-marco-MiniLM-L-6-v2
+set RERANK_CANDIDATES=30
+----------set NUM_GPU=0   # set 1 if you have GPU and want reranker on GPU
+

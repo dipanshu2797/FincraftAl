@@ -1,0 +1,51 @@
+Activate your venv (PowerShell):
+
+Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
+. .\.venv\Scripts\Activate.ps1
+
+
+or CMD:
+
+.\.venv\Scripts\activate.bat
+
+
+Install required packages (inside your venv). If you have GPU and want faster transcription, install the appropriate torch for CUDA.
+
+python -m pip install --upgrade pip setuptools wheel
+python -m pip install streamlit==1.37.1 langchain==0.2.11 langchain-community==0.2.9 sentence-transformers==2.2.2 pypdf==4.3.1 python-docx==1.1.2 docx2txt==0.8 tqdm moviepy ffmpeg-python faster-whisper python-pptx pandas openpyxl chromadb
+
+
+-->>Make sure ffmpeg binary is installed and on PATH (moviepy needs it). If you don't have it, use the download/extract commands I gave earlier.
+
+Prepare your folders:
+
+Put ALL documents into data/ (pdf/docx/txt/csv/xlsx/pptx/odt).
+
+Put videos you want the Video Tab to use in data/video_data/ (or another folder you pass with --video_data_dir).
+
+Run ingest (transcribes videos from the video_data folder only):
+
+python ingest.py --data_dir data --video_data_dir data/video_data --persist_dir chroma_db --chunk_size 600 --chunk_overlap 200 --workers 6 --whisper_model medium
+
+
+whisper_model=medium is higher accuracy; use small or tiny to speed up if CPU-only.
+
+If you have GPU, set environment variable NUM_GPU=1 before running.
+
+Start Ollama (in separate terminal) and ensure model loaded (mistral or the model you prefer):
+
+ollama pull mistral
+ollama serve
+
+
+Start the app:
+
+# set envs recommended for high-memory machine (PowerShell)
+$env:OLLAMA_MODEL="mistral"
+$env:OLLAMA_BASE_URL="http://127.0.0.1:11434"
+$env:NUM_CTX="4096"
+$env:NUM_PREDICT="512"
+$env:RETRIEVE_K="7"
+$env:NUM_GPU="1"
+
+streamlit run app.py

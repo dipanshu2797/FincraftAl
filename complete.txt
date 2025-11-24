@@ -1,0 +1,212 @@
+python -m venv .venv
+# Allow script execution just for this session (needed to run Activate.ps1)
+Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
+# Activate venv (PowerShell)
+. .\.venv\Scripts\Activate.ps1
+# You should now see '(.venv)' in your prompt
+python -m pip install --upgrade pip setuptools wheel
+
+--Install system FFmpeg (moviepy requires ffmpeg binary)
+Option A — Automatic download + add to PATH for current session (no admin)
+
+Run these in PowerShell inside the project directory:
+
+# download a portable FFmpeg build (essentials)
+Invoke-WebRequest -Uri "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip" -OutFile "ffmpeg.zip"
+Expand-Archive ffmpeg.zip -DestinationPath ffmpeg -Force
+# find extracted folder and add its bin to PATH for this session
+$ff = Get-ChildItem -Directory .\ffmpeg | Select-Object -First 1
+$ffbin = "$($ff.FullName)\bin"
+$env:PATH = "$ffbin;$env:PATH"
+# test
+ffmpeg -version
+
+
+If ffmpeg -version prints info → success.
+
+Option B — Install Chocolatey (optional) then choco install ffmpeg -y
+
+(Only if you want to use choco and are Admin.)
+
+
+--Install Python packages (core)
+
+Run the below to install the project dependencies recommended for this setup. This may take several minutes.
+
+This command installs: Streamlit, LangChain (0.2.11), langchain-community, sentence-transformers (for reranker), moviepy, faster-whisper, sentence-transformers, pypdf etc.
+
+python -m pip install streamlit==1.37.1 langchain==0.2.11 langchain-community==0.2.9 sentence-transformers==2.2.2 sentence-transformers moviepy ffmpeg-python faster-whisper python-pptx pandas openpyxl pypdf python-docx docx2txt tqdm chromadb
+
+
+Notes:
+
+sentence-transformers installs a CPU torch by default. If you want GPU support, follow next step to install a CUDA-specific torch wheel before or after this step.
+
+
+--(Optional, only if you have an NVIDIA GPU and want GPU acceleration) Install GPU PyTorch compatible with your CUDA
+
+Choose the appropriate wheel from PyTorch docs. Example for CUDA 11.8 (PowerShell):
+
+python -m pip install --index-url https://download.pytorch.org/whl/cu118 torch --upgrade
+# then reinstall faster-whisper to ensure it picks up GPU
+python -m pip install --upgrade faster-whisper
+
+
+If you don't have a GPU, skip this step — CPU will work but be slower.
+
+
+--Install sentence-transformers reranker (if not already done)
+python -m pip install sentence-transformers
+
+
+This installs CrossEncoder and the reranker models will be downloaded on first use.
+
+--Install Ollama (local LLM runner)
+
+Ollama must be installed separately. On Windows, download the installer from the official Ollama site and run it, or if you have a package manager use it. Steps:
+
+Download and run the Windows installer from Ollama: https://ollama.com
+ (follow their “Download” link).
+
+After installation, verify ollama is on your PATH:
+
+where ollama
+ollama version
+
+
+If where ollama shows a path and ollama version prints something, Ollama is installed correctly.
+
+
+--Pull the Mistral model into Ollama
+
+Pick the model name you want. Example (user preference was Mistral):
+
+# Pull a Mistral model supported by Ollama
+ollama pull mistral
+# OR if you want the instruct quantized tag (example)
+# ollama pull mistral:7b-instruct-q4_0
+
+
+If you get GPU memory errors while ollama loads a model, either use OLLAMA_NO_GPU=1 or pull a smaller model.
+
+--Prepare folders and put videos you want indexed into data/video_data/
+
+Create folders:
+
+mkdir data
+mkdir data\video_data
+
+
+Copy or move your videos into data\video_data. Example — using a real path from this session (image path used here as a demo; replace with an actual video file path):
+
+--(Optional) Set environment variables for the session (recommended)
+
+You can set these in PowerShell for the current terminal session. Adjust values for your machine:
+
+$env:OLLAMA_MODEL = "mistral"
+$env:OLLAMA_BASE_URL = "http://127.0.0.1:11434"
+$env:NUM_CTX = "4096"
+$env:NUM_PREDICT = "512"
+$env:RETRIEVE_K = "7"
+$env:NUM_GPU = "1"   # set "0" for CPU-only
+$env:EMBED_MODEL = "all-mpnet-base-v2"
+$env:RERANK_MODEL = "cross-encoder/ms-marco-MiniLM-L-6-v2"
+$env:RERANK_CANDIDATES = "30"
+$env:CHROMA_PERSIST_DIR = "chroma_db"
+
+
+If you prefer to make NUM_GPU persistent for all sessions:
+
+setx NUM_GPU "1"
+
+--Run the ingest pipeline (documents + videos)
+
+This will parse your data/ documents and will transcribe & index videos placed in data/video_data/ (because you passed --video_data_dir). It writes outputs into chroma_db/.
+
+python ingest.py --data_dir data --video_data_dir data/video_data --persist_dir chroma_db --chunk_size 600 --chunk_overlap 200 --workers 6 --whisper_model small
+
+
+Notes:
+
+Use --whisper_model medium for higher transcription accuracy (slower).
+
+If you set NUM_GPU=1 and installed GPU torch earlier, faster-whisper will use GPU and be much faster & higher quality.
+
+After ingest completes check these files:
+
+dir chroma_db
+
+# expected:
+# chroma_db\chunks.jsonl
+# chroma_db\video_chunks.jsonl
+# chroma_db\video_manifest.txt
+# chroma_db\<video_stem>.transcript.txt
+# chroma_db\<video_stem>.transcript.segments.json
+
+
+--Start Ollama server (separate terminal)
+
+If ollama serve is not running, open a new terminal and run:
+
+# If you want Ollama to ignore GPU (if you had GPU errors)
+# $env:OLLAMA_NO_GPU = "1"
+ollama serve
+
+
+Leave that window open — it runs the Ollama HTTP server for the local LLM.
+
+--Launch Streamlit app (in the venv terminal)
+
+Back in your venv-enabled PowerShell with environment variables set:
+
+streamlit run app.py
+
+
+Streamlit prints local URL (http://localhost:8501
+). Open that in your browser.
+
+
+--In-UI quick workflow to test
+
+Chat tab: ask a question about indexed docs → verify the RAG answer and sources.
+
+PDF Summarize: either pick an indexed PDF or upload a new one (saved to data/) and summarize.
+
+Video tab:
+
+Choose a video from the indexed list (created by ingest) or upload a new video (Streamlit saves it to data/video_data/).
+
+Click Process Video → see the refined summary (segment → aggregate) and related video suggestions (video-only).
+
+Download the summary with the download button.
+
+--Verify reranker works (quick test)
+
+Open Python REPL (in your venv) and run:
+
+python - <<'PY'
+from backend import get_doc_retriever, rerank_documents
+r = get_doc_retriever(k=30)
+cands = r.get_relevant_documents("onboarding workflow")
+print("candidates:", len(cands))
+ranked = rerank_documents("onboarding workflow", cands, top_k=5)
+for doc, score in ranked:
+    print(score, doc.metadata.get("source_file"))
+PY
+
+
+If you see scores and file names, reranker is functioning.
+
+--If you encounter common errors — quick fixes
+
+FFmpeg not found: ensure ffmpeg -version works in the same shell where you run ingest.py.
+
+faster-whisper errors / torch errors: reinstall correct torch wheel for your platform/CUDA or run CPU-only.
+
+Ollama model memory errors: set OLLAMA_NO_GPU=1 or try smaller model; or increase system RAM / use a machine with GPU.
+
+FAISS install fails on Windows: use Chroma or SKLearn fallback — or use Conda to install faiss-cpu.
+
+Permission / ExecutionPolicy error when activating venv: run Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force then activate.
+
+--

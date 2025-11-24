@@ -1,0 +1,62 @@
+python -m venv .venv
+Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
+. .\.venv\Scripts\Activate.ps1
+python -m pip install --upgrade pip setuptools wheel
+# on Linux, preferred:
+python -m pip install -r requirements.txt
+
+$env:OLLAMA_MODEL = "mistral"                       
+$env:OLLAMA_BASE_URL = "http://127.0.0.1:11434"
+$env:NUM_CTX = "4096"          # large context window
+$env:NUM_PREDICT = "512"       # generous output tokens
+$env:RETRIEVE_K = "5"          # retrieve top-5 docs
+# If you must force CPU (slower) for debugging:
+# $env:OLLAMA_NO_GPU = "1"
+
+
+python ingest.py --data_dir data --persist_dir chroma_db --chunk_size 600 --chunk_overlap 200 --workers 8
+
+ollama pull mistral                   # or quantized if you prefer
+ollama serve
+
+# set envs (PowerShell example)
+$env:OLLAMA_MODEL = "mistral"
+$env:OLLAMA_BASE_URL = "http://127.0.0.1:11434"
+$env:NUM_CTX = "4096"
+$env:NUM_PREDICT = "512"
+$env:RETRIEVE_K = "5"
+streamlit run app.py
+
+
+-----------
+NEW COMMAND
+-----------
+# If you already created .venv
+
+python -m venv .venv
+. .\.venv\Scripts\Activate.ps1
+
+
+Run ingest (transcribes videos from the video_data folder only):
+
+python ingest.py --data_dir data --video_data_dir data/video_data --persist_dir chroma_db --chunk_size 600 --chunk_overlap 200 --workers 6 --whisper_model medium
+
+
+whisper_model=medium is higher accuracy; use small or tiny to speed up if CPU-only.
+
+If you have GPU, set environment variable NUM_GPU=1 before running.
+
+python -m pip install --upgrade pip setuptools wheel
+python -m pip install moviepy ffmpeg-python faster-whisper python-pptx pandas
+
+python -m pip install --index-url https://download.pytorch.org/whl/cpu torch
+
+python -m pip install --index-url https://download.pytorch.org/whl/cu118 torch
+python -m pip install faster-whisper --upgrade
+
+
+--Open PowerShell as Administrator and run:
+
+choco install ffmpeg -y
+
+--After install, restart your terminal.
