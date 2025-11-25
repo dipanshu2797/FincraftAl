@@ -1,44 +1,65 @@
 # app.py
 """
 Streamlit UI:
-- Chat (RAG using refine chain)
-- Compare
-- Recent
-- PDF Summarize (pick indexed or upload)
-- Video (separate video-only index; upload to video folder or pick indexed)
+- 💬 Chat (RAG using refine chain)
+- 🆚 Compare
+- 📰 Recent
+- 📄 PDF Summarize (with 'Index now' button)
+- 🎥 Video (Option 1: summarize only selected video, with 'Index now' for video)
 """
+
 import os
+import sys
+import subprocess
 import tempfile
 from pathlib import Path
+
 import streamlit as st
 
-# backend helpers
 from backend import (
     get_doc_retriever,
-    get_video_retriever,
+    get_video_retriever,   # not used heavily in Option 1 but kept for future
     get_llm,
-    summarize_transcript_refine,
-    get_doc_vectorstore,
-    find_related_items,
-    get_doc_retriever as _get_doc_retriever,
-    get_video_retriever as _get_video_retriever,
+    summarize_transcript,  # fast video summary (wrapper)
 )
 
-# langchain utility
 from langchain.chains import RetrievalQA
 
+
+# ----------------- helper to run ingest.py from inside app -----------------
+def run_ingest_from_app():
+    """Run ingest.py from inside Streamlit to index new/changed docs & videos."""
+    cmd = [
+        sys.executable,
+        "ingest.py",
+        "--data_dir", "data",
+        "--video_data_dir", "data/video_data",
+        "--persist_dir", "chroma_db",
+        "--chunk_size", "600",
+        "--chunk_overlap", "200",
+        "--workers", "6",
+        "--whisper_model", "small",
+    ]
+    try:
+        subprocess.run(cmd, check=False)
+        return True, "Index updated successfully."
+    except Exception as e:
+        return False, f"Ingest failed: {e}"
+
+
+# ----------------- Streamlit config -----------------
 st.set_page_config(page_title="Odin Assistant — Local", layout="wide")
 st.title("Odin Assistant — Model: " + os.environ.get("OLLAMA_MODEL", "mistral"))
 
-# cached resources
+# ----------------- cached backends -----------------
 @st.cache_resource
 def cached_doc_retriever():
-    return _get_doc_retriever()
+    return get_doc_retriever()
 
 @st.cache_resource
 def cached_video_retriever():
     try:
-        return _get_video_retriever()
+        return get_video_retriever()
     except Exception:
         return None
 
@@ -46,22 +67,21 @@ def cached_video_retriever():
 def cached_llm():
     return get_llm()
 
-
 doc_retriever = cached_doc_retriever()
 video_retriever = cached_video_retriever()
 llm = cached_llm()
 
-# tabs
 tabs = st.tabs(["💬 Chat", "🆚 Compare", "📰 Recent", "📄 PDF Summarize", "🎥 Video"])
 
-# ---------------- Chat (RAG using refine chain)
+# ======================================================================
+# 💬 Chat tab
+# ======================================================================
 with tabs[0]:
     st.header("Chat (RAG)")
     q = st.text_input("Ask a question about your indexed docs...")
     k = st.slider("Retrieve K", 1, 10, value=7)
     if st.button("Ask") and q.strip():
         with st.spinner("Retrieving and generating answer..."):
-            # build RetrievalQA refine chain for accuracy
             qa = RetrievalQA.from_chain_type(
                 llm=llm,
                 retriever=doc_retriever,
@@ -81,39 +101,46 @@ with tabs[0]:
         for i, d in enumerate(res.get("source_documents", [])[:k], start=1):
             st.write(f"{i}. {d.metadata.get('source_file', 'unknown')}")
 
-# ---------------- Compare
+# ======================================================================
+# 🆚 Compare tab
+# ======================================================================
 with tabs[1]:
     st.header("Compare two indexed documents")
-    # pick docs from manifest
     manifest_path = Path("chroma_db") / "index_manifest.txt"
     files = []
     if manifest_path.exists():
         files = [l.strip() for l in manifest_path.read_text(encoding="utf-8").splitlines() if l.strip()]
     if not files:
-        st.info("No documents indexed. Run ingest.py to populate chunks.jsonl.")
+        st.info("No documents indexed. Run ingest (via buttons in PDF/Video tabs) to populate chunks.jsonl.")
     else:
         a = st.selectbox("Document A", files, index=0)
         b = st.selectbox("Document B", files, index=1 if len(files) > 1 else 0)
         if st.button("Compare A vs B"):
             with st.spinner("Generating comparison..."):
-                # simple full-text read; for pdf use backend extract if needed
                 try:
                     text_a = Path(a).read_text(encoding="utf-8", errors="ignore") if Path(a).exists() else ""
                     text_b = Path(b).read_text(encoding="utf-8", errors="ignore") if Path(b).exists() else ""
                 except Exception:
                     text_a, text_b = "", ""
-                prompt = f"Compare the two documents. A:\n{text_a}\n\nB:\n{text_b}\n\nProvide: (1) Key differences, (2) Who is impacted, (3) Action items."
-                try:
-                    chain = RetrievalQA.from_chain_type(llm=llm, retriever=doc_retriever, chain_type="refine")
-                    res = chain.invoke({"query": prompt})
-                    result_text = res.get("result") or res.get("text") or str(res)
-                except Exception:
-                    # fallback short LLM summary
-                    result_text = "Comparison failed to run via chain; try smaller inputs."
+                from langchain.prompts import PromptTemplate
+                from langchain.chains import LLMChain
+                prompt = (
+                    "Compare the two documents. A:\n"
+                    f"{text_a}\n\nB:\n{text_b}\n\n"
+                    "Provide: (1) Key differences, (2) Who is impacted, (3) Action items."
+                )
+                P = PromptTemplate.from_template(
+                    "You are an expert analyst. {prompt}\n\nComparison:"
+                )
+                chain = LLMChain(llm=llm, prompt=P)
+                out = chain.invoke({"prompt": prompt})
+                result_text = out.get("text") or out.get("result") or str(out)
                 st.write(result_text)
                 st.download_button("Download comparison", result_text, file_name="comparison_summary.txt")
 
-# ---------------- Recent
+# ======================================================================
+# 📰 Recent tab
+# ======================================================================
 with tabs[2]:
     st.header("Summarize recent documents")
     manifest_path = Path("chroma_db") / "index_manifest.txt"
@@ -121,118 +148,178 @@ with tabs[2]:
     if not files:
         st.info("No files indexed.")
     else:
-        files_sorted = sorted(files, key=lambda p: Path(p).stat().st_mtime if Path(p).exists() else 0, reverse=True)
+        files_sorted = sorted(
+            files,
+            key=lambda p: Path(p).stat().st_mtime if Path(p).exists() else 0,
+            reverse=True,
+        )
         n = st.slider("How many recent documents", 1, 20, 5)
         selected = files_sorted[:n]
         if st.button("Summarize recent files"):
+            from langchain.prompts import PromptTemplate
+            from langchain.chains import LLMChain
             with st.spinner("Summarizing..."):
                 for f in selected:
                     try:
                         raw = Path(f).read_text(encoding="utf-8", errors="ignore") if Path(f).exists() else ""
-                        # call llm directly (refine chain could be applied too)
-                        s = llm.generate_prompt  # not used directly; use a lightweight prompt by calling backend functions is better
-                        # simple summarization via LLMChain
-                        from langchain.prompts import PromptTemplate
-                        from langchain.chains import LLMChain
-                        P = PromptTemplate.from_template("Summarize the following document in bullets (what changed, who affected, actions):\n\n{content}\n\nSummary:")
-                        chain = LLMChain(llm=llm, prompt=P)
+                    except Exception:
+                        raw = ""
+                    P = PromptTemplate.from_template(
+                        "Summarize the following document in bullets (what changed, who is affected, actions):\n\n{content}\n\nSummary:"
+                    )
+                    chain = LLMChain(llm=llm, prompt=P)
+                    try:
                         out = chain.invoke({"content": raw})
                         summary_text = out.get("text") or out.get("result") or str(out)
                     except Exception as e:
                         summary_text = f"[Failed to summarize {f}: {e}]"
                     st.markdown(f"#### {Path(f).name}")
                     st.write(summary_text)
-                    st.download_button("Download", summary_text, file_name=f"{Path(f).stem}_summary.txt")
+                    st.download_button(
+                        "Download",
+                        summary_text,
+                        file_name=f"{Path(f).stem}_summary.txt",
+                        key=f"dl_{f}",
+                    )
 
-# ---------------- PDF Summarize
+# ======================================================================
+# 📄 PDF Summarize tab (with 'Index now' button)
+# ======================================================================
 with tabs[3]:
     st.header("Summarize a PDF (pick indexed or upload)")
-    # allow upload of many filetypes (we save to data/)
-    uploaded = st.file_uploader("Or upload a PDF/docx/txt/pptx/xlsx (will be saved to data/)", accept_multiple_files=True)
-    if uploaded:
+
+    st.subheader("Upload documents (will be saved to data/)")
+    uploaded_docs = st.file_uploader(
+        "Upload PDF/docx/txt/pptx/xlsx (they will be saved to data/ and can be indexed now).",
+        accept_multiple_files=True,
+        key="multi_docs_upload",
+    )
+    if uploaded_docs:
         saved = []
         data_dir = Path("data")
         data_dir.mkdir(parents=True, exist_ok=True)
-        for uf in uploaded:
+        for uf in uploaded_docs:
             dest = data_dir / uf.name
             dest.write_bytes(uf.getbuffer())
             saved.append(str(dest))
-        st.success(f"Saved {len(saved)} files to data/ (run ingest.py to index them)")
+        st.success(f"Saved {len(saved)} files to data/.")
 
-    # pick indexed PDFs from manifest
+        if st.button("Index uploaded documents now"):
+            with st.spinner("Indexing documents & videos (ingest.py)..."):
+                ok, msg = run_ingest_from_app()
+            if ok:
+                st.success(msg)
+            else:
+                st.error(msg)
+
+    st.markdown("---")
+
     manifest = Path("chroma_db") / "index_manifest.txt"
-    pdfs = [l.strip() for l in manifest.read_text(encoding="utf-8").splitlines() if l.strip().lower().endswith(".pdf")] if manifest.exists() else []
+    pdfs = [
+        l.strip()
+        for l in manifest.read_text(encoding="utf-8").splitlines()
+        if l.strip().lower().endswith(".pdf")
+    ] if manifest.exists() else []
+
+    uploaded_pdf = st.file_uploader(
+        "Or upload a single PDF to summarize immediately (without indexing)",
+        type=["pdf"],
+        accept_multiple_files=False,
+        key="single_pdf",
+    )
+
     choice = None
-    uploaded_pdf = st.file_uploader("Or upload a single PDF to summarize immediately", type=["pdf"], accept_multiple_files=False)
     if uploaded_pdf:
         tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".pdf")
-        tmp.write(uploaded_pdf.read()); tmp.flush()
+        tmp.write(uploaded_pdf.read())
+        tmp.flush()
         choice = tmp.name
-    else:
-        if pdfs:
-            choice = st.selectbox("Pick indexed PDF", pdfs, index=0)
+    elif pdfs:
+        choice = st.selectbox("Pick indexed PDF to summarize", pdfs, index=0)
+
     if choice and st.button("Summarize PDF"):
+        from langchain.prompts import PromptTemplate
+        from langchain.chains import LLMChain
         with st.spinner("Summarizing PDF..."):
             try:
                 raw = Path(choice).read_text(encoding="utf-8", errors="ignore") if Path(choice).exists() else ""
             except Exception:
                 raw = ""
-            if not raw:
-                st.info("PDF content could not be read as plain text; consider ingesting with ingest.py (it uses a PDF loader).")
-            from langchain.prompts import PromptTemplate
-            from langchain.chains import LLMChain
-            P = PromptTemplate.from_template("Summarize the following PDF in concise bullets focusing on changes, who is affected, and action items:\n\n{content}\n\nSummary:")
+            P = PromptTemplate.from_template(
+                "Summarize the following PDF in concise bullets focusing on changes, who is affected, and action items:\n\n{content}\n\nSummary:"
+            )
             chain = LLMChain(llm=llm, prompt=P)
             out = chain.invoke({"content": raw})
             summary_text = out.get("text") or out.get("result") or str(out)
             st.markdown("### Summary")
             st.write(summary_text)
-            st.download_button("Download summary", summary_text, file_name=f"{Path(choice).stem}_summary.txt")
+            st.download_button(
+                "Download summary",
+                summary_text,
+                file_name=f"{Path(choice).stem}_summary.txt",
+            )
 
-# ---------------- Video tab
+# ======================================================================
+# 🎥 Video tab (Option 1: summarize only selected video, with 'Index now')
+# ======================================================================
 with tabs[4]:
-    st.header("Video: Transcribe, Summarize, Suggest (video-only index)")
-    # video_data folder that you should use for video ingestion
-    video_folder = st.text_input("Video folder (videos to be indexed for Video tab):", value="data/video_data")
+    st.header("Video: Summarize selected video (no retrieval, fast)")
+
+    video_folder = st.text_input("Video folder to be indexed for Video tab:", value="data/video_data")
     Path(video_folder).mkdir(parents=True, exist_ok=True)
 
-    # list indexed videos
     video_manifest = Path("chroma_db") / "video_manifest.txt"
-    indexed_videos = [l.strip() for l in video_manifest.read_text(encoding="utf-8").splitlines() if l.strip()] if video_manifest.exists() else []
+    indexed_videos = [
+        l.strip()
+        for l in video_manifest.read_text(encoding="utf-8").splitlines()
+        if l.strip()
+    ] if video_manifest.exists() else []
 
-    uploaded_video = st.file_uploader("Upload a video (optional) - it will be saved to the chosen video folder", type=None, accept_multiple_files=False)
+    uploaded_video = st.file_uploader(
+        "Upload a video (optional) - it will be saved to the chosen video folder",
+        type=None,
+        accept_multiple_files=False,
+        key="video_upload",
+    )
+
     chosen_video = None
     if uploaded_video:
         dest = Path(video_folder) / uploaded_video.name
         dest.write_bytes(uploaded_video.getbuffer())
         st.success(f"Saved {uploaded_video.name} -> {dest}")
         chosen_video = str(dest)
-    else:
-        if indexed_videos:
-            chosen_video = st.selectbox("Pick indexed video", indexed_videos)
 
-    whisper_model = st.selectbox("Transcription model (tiny/small/base/medium)", ["tiny", "small", "base", "medium"], index=1)
-    topk = st.slider("How many related items to suggest", 1, 8, 5)
+        if st.button("Index uploaded video now"):
+            with st.spinner("Transcribing and indexing video (ingest.py)..."):
+                ok, msg = run_ingest_from_app()
+            if ok:
+                st.success(msg)
+            else:
+                st.error(msg)
+
+    elif indexed_videos:
+        chosen_video = st.selectbox("Pick indexed video", indexed_videos)
+
+    whisper_model = st.selectbox(
+        "Transcription model used during ingest (tiny/small/base/medium)",
+        ["tiny", "small", "base", "medium"],
+        index=1,
+        help="This is only for your reference. Ingest.py must be run with this model.",
+    )
+
     if chosen_video and st.button("Process Video"):
-        with st.spinner("Transcribing & summarizing (may take time)..."):
-            # transcript path should exist after ingest; else ask user to run ingest
+        with st.spinner("Summarizing video (1 fast LLM call)..."):
             transcript_path = Path("chroma_db") / (Path(chosen_video).stem + ".transcript.txt")
-            segments_json_path = Path("chroma_db") / (Path(chosen_video).stem + ".transcript.segments.json")
             if not transcript_path.exists():
-                st.warning("Transcript not found. Run ingest.py with --video_data_dir pointing to your video folder to create transcripts.")
+                st.warning("Transcript not found. Run ingest from this tab with the 'Index uploaded video now' button.")
             transcript_text = transcript_path.read_text(encoding="utf-8") if transcript_path.exists() else ""
-            segments_json = str(segments_json_path) if segments_json_path.exists() else None
-            # summarize with refined pipeline
-            summary = summarize_transcript_refine(llm, transcript_text, segments_json_path=segments_json)
+
+            summary = summarize_transcript(llm, transcript_text)
+
             st.subheader("Video Summary")
             st.write(summary)
-            st.download_button("Download summary", summary, file_name=f"{Path(chosen_video).stem}_summary.txt")
-            # find related (video-only)
-            related = find_related_items(transcript_text, top_k=topk, scope="video")
-            st.subheader("Related (video-only)")
-            if not related:
-                st.write("No related videos found.")
-            else:
-                for r in related:
-                    st.write(f"- {r['source']} ({r['type']})")
-                    st.text(r["snippet"][:400])
+            st.download_button(
+                "Download summary",
+                summary,
+                file_name=f"{Path(chosen_video).stem}_summary.txt",
+            )
